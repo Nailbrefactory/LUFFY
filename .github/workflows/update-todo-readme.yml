@@ -1,0 +1,184 @@
+name: Update README TODO list
+
+on:
+  workflow_dispatch:
+    inputs:
+      token:
+        description: Optional PAT with repo contents write; defaults to GITHUB_TOKEN
+        required: false
+        type: string
+        default: ""
+      dry_run:
+        description: Print proposed README diff without writing
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  update-readme-todos:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout dev
+        uses: actions/checkout@v4
+        with:
+          ref: dev
+          fetch-depth: 0
+          token: ${{ inputs.token || github.token }}
+
+      - name: Fetch main
+        run: git fetch origin main:refs/heads/main
+
+      - name: Update TODO section
+        env:
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          python3 - <<'PY'
+          import subprocess, re, os, pathlib, difflib
+
+          def git(*args):
+              p = subprocess.run(["git", *args], text=True, capture_output=True)
+              if p.returncode != 0:
+                  raise RuntimeError(f"git {' '.join(args)} failed: {p.stderr.strip()}")
+              return p.stdout
+
+          def norm(s):
+              s = s.lower().strip()
+              s = re.sub(r"\s+", " ", s)
+              s = re.sub(r"[`*_]", "", s)
+              return s
+
+          def parse_todos(ref, path):
+              try:
+                  text = git("show", f"{ref}:{path}")
+              except RuntimeError:
+                  return []
+              out = []
+              for lineno, line in enumerate(text.splitlines(), 1):
+                  m = re.search(r"(?<!\S)#\s*(TODO\b.*)$", line)
+                  if not m:
+                      continue
+                  raw = m.group(1).strip()
+                  msg = re.sub(r"^TODO\s*:?\s*", "", raw).strip()
+                  out.append({"line": lineno, "message": msg, "norm": norm(msg)})
+              return out
+
+          readme = pathlib.Path("README.md")
+          text = readme.read_text(encoding="utf-8")
+          lines = text.splitlines()
+          title = "### 📝 Complete TODO List"
+          try:
+              start = next(i for i, l in enumerate(lines) if l.strip() == title)
+          except StopIteration:
+              raise SystemExit("TODO title not found")
+
+          end = next((i for i in range(start + 1, len(lines)) if lines[i].startswith("## ")), len(lines))
+          entry_re = re.compile(r"^- \[ \] \*\*(?P<path>.+?):(?P<line>\d+)\*\* - (?P<text>.*)$")
+          entries = []
+          for idx in range(start + 1, end):
+              m = entry_re.match(lines[idx])
+              if m:
+                  d = m.groupdict()
+                  d["line"] = int(d["line"])
+                  d["index"] = idx
+                  d["remove"] = False
+                  entries.append(d)
+
+          py_files = [p for p in git("ls-files").splitlines() if p.endswith(".py")]
+          all_todo_count = 0
+          for p in py_files:
+              all_todo_count += len(parse_todos("HEAD", p))
+          print(f"Scanned {len(py_files)} Python files on dev; found {all_todo_count} TODO comments.")
+
+          changed = [p for p in git("diff", "--name-only", "main...HEAD").splitlines() if p.endswith(".py")]
+          print("Changed Python files main...dev:", changed)
+
+          final_entries = list(entries)
+          for path in changed:
+              main_todos = parse_todos("main", path)
+              dev_todos = parse_todos("HEAD", path)
+              print(f"\n=== {path}: main {len(main_todos)}, dev {len(dev_todos)} ===")
+
+              dev_queue = {}
+              for t in dev_todos:
+                  dev_queue.setdefault(t["norm"], []).append(t)
+              used_dev = set()
+              path_entries = [e for e in entries if e["path"] == path]
+
+              for e in path_entries:
+                  q = dev_queue.get(norm(e["text"]), [])
+                  match = None
+                  for t in q:
+                      if id(t) not in used_dev:
+                          match = t
+                          break
+                  if match is not None:
+                      used_dev.add(id(match))
+                      if e["line"] != match["line"]:
+                          print(f"UPDATE line {e['line']} -> {match['line']}: {e['text'][:160]}")
+                      e["line"] = match["line"]
+                  else:
+                      main_norms = {t["norm"] for t in main_todos}
+                      if norm(e["text"]) in main_norms:
+                          e["remove"] = True
+                          print(f"REMOVE: {e['line']}: {e['text'][:160]}")
+                      else:
+                          print(f"PRESERVE unrelated README entry: {e['line']}: {e['text'][:160]}")
+
+              existing_norms = {norm(e["text"]) for e in path_entries if not e["remove"]}
+              for t in dev_todos:
+                  if id(t) in used_dev or t["norm"] in existing_norms:
+                      continue
+                  print(f"ADD {t['line']}: {t['message'][:160]}")
+                  final_entries.append({"path": path, "line": t["line"], "text": t["message"], "remove": False})
+
+          final_entries = [e for e in final_entries if not e.get("remove")]
+          final_entries.sort(key=lambda e: (e["path"], e["line"]))
+
+          section = lines[start + 1:end]
+          leading = []
+          trailing = []
+          seen_entry = False
+          for l in section:
+              if entry_re.match(l):
+                  seen_entry = True
+              elif not seen_entry:
+                  leading.append(l)
+              else:
+                  trailing.append(l)
+
+          new_section = leading + [
+              f"- [ ] **{e['path']}:{e['line']}** - {e['text']}" for e in final_entries
+          ] + trailing
+          new_lines = lines[:start + 1] + new_section + lines[end:]
+          new_text = "\n".join(new_lines)
+          if text.endswith("\n"):
+              new_text += "\n"
+
+          if os.environ.get("DRY_RUN", "true").lower() == "true":
+              print("\n--- README DIFF (dry run) ---")
+              diff = difflib.unified_diff(
+                  text.splitlines(),
+                  new_text.splitlines(),
+                  fromfile="README.md (current)",
+                  tofile="README.md (proposed)",
+                  lineterm="",
+                  n=3,
+              )
+              print("\n".join(diff))
+              print("--- END DIFF ---")
+          else:
+              readme.write_text(new_text, encoding="utf-8")
+              print("README.md updated.")
+          PY
+
+      - name: Commit and push README
+        if: ${{ inputs.dry_run == false }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add README.md
+          git commit -m "docs: update TODO list after dev implementation"
+          git push origin HEAD:dev
