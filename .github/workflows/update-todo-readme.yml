@@ -1,18 +1,8 @@
 name: Update README TODO list
 
 on:
-  workflow_dispatch:
-    inputs:
-      token:
-        description: Optional PAT with repo contents write; defaults to GITHUB_TOKEN
-        required: false
-        type: string
-        default: ""
-      dry_run:
-        description: Print proposed README diff without writing
-        required: false
-        type: boolean
-        default: true
+  push:
+    branches: [dev]
 
 permissions:
   contents: write
@@ -20,20 +10,21 @@ permissions:
 jobs:
   update-readme-todos:
     runs-on: ubuntu-latest
+    if: github.actor != 'github-actions[bot]'
     steps:
       - name: Checkout dev
         uses: actions/checkout@v4
         with:
           ref: dev
           fetch-depth: 0
-          token: ${{ inputs.token || github.token }}
+          token: ${{ github.token }}
 
       - name: Fetch main
         run: git fetch origin main:refs/heads/main
 
       - name: Update TODO section
         env:
-          DRY_RUN: ${{ inputs.dry_run }}
+          DRY_RUN: ${{ contains(github.event.head_commit.message, '[apply-todo-readme]') && 'false' || 'true' }}
         run: |
           python3 - <<'PY'
           import subprocess, re, os, pathlib, difflib
@@ -175,7 +166,7 @@ jobs:
           PY
 
       - name: Commit and push README
-        if: ${{ inputs.dry_run == false }}
+        if: ${{ contains(github.event.head_commit.message, '[apply-todo-readme]') }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
